@@ -5,10 +5,14 @@ on:
     branches:
       - main
 
-jobs:
-  docker:
-    runs-on: ubuntu-latest
+env:
+  IMAGE_NAME: miloradknezevic/feridockerci
+  API_PORT: 8080
+  POSTMAN_COLLECTION: tests/postman/FeriDockerCI.postman_collection.json
 
+jobs:
+  test:
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -43,6 +47,74 @@ jobs:
           name: CodeCoverageReport
           path: coveragereport
 
+  functional-test:
+    runs-on: ubuntu-latest
+    needs: test
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image (brez pusha)
+        run: docker build -t $IMAGE_NAME:ci .
+
+      - name: Start API container
+        run: docker run -d --name api -p $API_PORT:8080 -e ASPNETCORE_ENVIRONMENT=Development $IMAGE_NAME:ci
+
+      - name: Wait for API
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf -o /dev/null http://localhost:$API_PORT/api/items; then
+              echo "API je pripravljen"; exit 0
+            fi
+            echo "Čakam na API ($i/30)..."; sleep 2
+          done
+          echo "API se ni zagnal"; docker logs api; exit 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Newman
+        run: npm install -g newman newman-reporter-htmlextra
+
+      - name: Run Postman functional tests
+        run: >
+          newman run $POSTMAN_COLLECTION
+          --env-var "baseUrl=http://localhost:$API_PORT"
+          --reporters cli,junit,htmlextra
+          --reporter-junit-export NewmanResults/newman-results.xml
+          --reporter-htmlextra-export NewmanResults/newman-report.html
+
+      - name: API container logs
+        if: failure()
+        run: docker logs api
+
+      - name: Functional test report
+        uses: dorny/test-reporter@v2
+        if: always()
+        with:
+          name: Postman funkcionalni testi
+          path: NewmanResults/*.xml
+          reporter: java-junit
+
+      - name: Upload Newman results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: functional-test-results
+          path: NewmanResults
+
+  build:
+    runs-on: ubuntu-latest
+    needs: functional-test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Login to Docker Hub
         uses: docker/login-action@v3
         with:
@@ -55,12 +127,16 @@ jobs:
           context: .
           push: true
           tags: |
-            miloradknezevic/feridockerci:latest
-            miloradknezevic/feridockerci:${{ github.sha }}
+            ${{ env.IMAGE_NAME }}:latest
+            ${{ env.IMAGE_NAME }}:${{ github.sha }}
 
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
       - name: Deploy to Azure Web App
         uses: azure/webapps-deploy@v3
         with:
           app-name: vaja2
           publish-profile: ${{ secrets.AZURE_WEBAPP_PUBLISH_PROFILE }}
-          images: miloradknezevic/feridockerci:latest
+          images: ${{ env.IMAGE_NAME }}:${{ github.sha }}
